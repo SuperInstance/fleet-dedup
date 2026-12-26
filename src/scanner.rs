@@ -1,52 +1,49 @@
 use std::path::{Path, PathBuf};
 
-/// A discovered git repo
-#[derive(Debug, Clone, serde::Serialize)]
+/// A discovered git repo. `name` is its path below the scanned directory.
+#[derive(Debug, Clone)]
 pub struct Repo {
     pub path: PathBuf,
     pub name: String,
 }
 
-/// Scan a directory recursively for git repos (directories containing .git)
+/// Find git repos (directories containing `.git`) below `root`.
+///
+/// Symbolic links are not followed, so one repo is never listed twice.
+/// Directories that cannot be read are reported on stderr.
 pub fn scan_repos(root: &Path) -> Result<Vec<Repo>, std::io::Error> {
     let mut repos = Vec::new();
-    scan_repos_recursive(root, &mut repos)?;
-    repos.sort_by(|a, b| a.name.cmp(&b.name));
-    Ok(repos)
-}
-
-fn scan_repos_recursive(dir: &Path, repos: &mut Vec<Repo>) -> Result<(), std::io::Error> {
-    let entries = match std::fs::read_dir(dir) {
-        Ok(e) => e,
-        Err(_) => return Ok(()), // skip unreadable dirs
-    };
-
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if !path.is_dir() {
-            continue;
-        }
-
-        // Skip hidden dirs at the top level
-        let name = path.file_name().unwrap_or_default().to_string_lossy();
-        if name.starts_with('.') {
-            continue;
-        }
-
-        // Check if this is a git repo
-        if path.join(".git").is_dir() {
-            repos.push(Repo {
-                name: name.to_string(),
-                path: path.clone(),
-            });
-            // Don't recurse into git repos — we won't find nested ones
-        } else {
-            // Recurse into non-git directories
-            scan_repos_recursive(&path, repos)?;
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(e) if dir == root => return Err(e),
+            Err(e) => {
+                eprintln!("warning: skipped {}: {e}", dir.display());
+                continue;
+            }
+        };
+        for entry in entries {
+            let entry = entry?;
+            let path = entry.path();
+            if !entry.file_type()?.is_dir() || entry.file_name().to_string_lossy().starts_with('.')
+            {
+                continue;
+            }
+            // Repos inside repos are part of the outer one.
+            if path.join(".git").is_dir() {
+                let name = path.strip_prefix(root).unwrap_or(&path);
+                repos.push(Repo {
+                    name: name.to_string_lossy().into_owned(),
+                    path,
+                });
+            } else {
+                pending.push(path);
+            }
         }
     }
-
-    Ok(())
+    repos.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(repos)
 }
 
 #[cfg(test)]
@@ -105,7 +102,7 @@ mod tests {
         make_repo(&nested, "nested-repo");
         let repos = scan_repos(tmp.path()).unwrap();
         assert_eq!(repos.len(), 1);
-        assert_eq!(repos[0].name, "nested-repo");
+        assert_eq!(repos[0].name, "subdir/nested-repo");
     }
 
     #[test]

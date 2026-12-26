@@ -1,9 +1,10 @@
 [package]
 repository = "https://github.com/SuperInstance/fleet-dedup"
 name = "fleet-dedup"
-version = "0.1.0"
-license = "MIT OR Apache-2.0"
+version = "0.2.0"
+license = "MIT"
 edition = "2021"
+exclude = ["dedup-plan.json", ".github/"]
 description = "Detect duplicate and near-duplicate repos in a fleet"
 
 [[bin]]
@@ -16,7 +17,6 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 blake3 = "1"
 walkdir = "2"
-hex = "0.4"
 rayon = "1.10"
 anyhow = "1.0.102"
 
