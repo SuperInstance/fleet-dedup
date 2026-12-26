@@ -7,18 +7,21 @@ use clap::Parser;
 use std::path::PathBuf;
 
 #[derive(Parser, Debug)]
-#[command(name = "fleet-dedup", about = "Detect duplicate and near-duplicate repos in a fleet")]
+#[command(
+    name = "fleet-dedup",
+    about = "Detect duplicate and near-duplicate repos in a fleet"
+)]
 struct Cli {
     /// Directory to scan for git repos
     scan_dir: PathBuf,
 
-    /// Show what would happen without acting
+    /// Only write the plan (this tool never changes repos, with or without it)
     #[arg(long)]
     dry_run: bool,
 
-    /// Maximum Hamming distance for near-duplicate detection (0-255)
-    #[arg(long, default_value = "3")]
-    max_distance: u32,
+    /// Part of the files two repos must share to be near-duplicates (0.5-1)
+    #[arg(long, default_value = "0.9")]
+    min_similarity: f64,
 
     /// Output file for JSON dedup plan (stdout if omitted)
     #[arg(long)]
@@ -27,6 +30,10 @@ struct Cli {
 
 fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
+    anyhow::ensure!(
+        (0.5..=1.0).contains(&cli.min_similarity),
+        "--min-similarity must be between 0.5 and 1"
+    );
 
     eprintln!("🔍 Scanning {} for git repos...", cli.scan_dir.display());
     let repos = scanner::scan_repos(&cli.scan_dir)?;
@@ -41,7 +48,7 @@ fn main() -> anyhow::Result<()> {
     let fingerprints = fingerprint::compute_all(&repos);
 
     eprintln!("📊 Comparing fingerprints...");
-    let groups = group::group_repos(&fingerprints, cli.max_distance);
+    let groups = group::group_repos(&fingerprints, cli.min_similarity);
 
     eprintln!("📋 Generating dedup plan...");
     let dedup_plan = plan::generate_plan(&groups, &fingerprints);

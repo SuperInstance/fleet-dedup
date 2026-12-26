@@ -1,7 +1,6 @@
 use crate::fingerprint::Fingerprint;
 use crate::group::{GroupKind, RepoGroup};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct DedupPlan {
@@ -50,148 +49,87 @@ pub struct RepoDetail {
     pub has_readme: bool,
 }
 
-pub fn generate_plan(groups: &[RepoGroup], fingerprints: &[Fingerprint]) -> DedupPlan {
-    let fp_map: HashMap<&str, &Fingerprint> = fingerprints
-        .iter()
-        .map(|fp| (fp.repo_name.as_str(), fp))
-        .collect();
-
+pub fn generate_plan(groups: &[RepoGroup], fps: &[Fingerprint]) -> DedupPlan {
     let mut actions = Vec::new();
     let mut duplicate_groups = Vec::new();
-    let mut repos_to_keep = std::collections::HashSet::new();
-    let mut repos_to_archive = std::collections::HashSet::new();
+    let mut archived = 0;
+    let count = |kind| groups.iter().filter(|g| g.kind == kind).count();
+    // A repo can head more than one group; say "keep" once.
+    let mut kept = std::collections::BTreeSet::new();
 
-    let mut exact_count = 0;
-    let mut near_count = 0;
-    let mut fork_count = 0;
-
-    for (idx, group) in groups.iter().enumerate() {
-        match group.kind {
-            GroupKind::ExactDuplicate => exact_count += 1,
-            GroupKind::NearDuplicate => near_count += 1,
-            GroupKind::Fork => fork_count += 1,
-        }
-
-        // Primary repo: keep
-        repos_to_keep.insert(group.primary.clone());
-        actions.push(Action {
-            repo: group.primary.clone(),
-            action: "keep".to_string(),
-            reason: format!(
-                "Primary repo for {} group — most commits/tests/readme",
-                match group.kind {
-                    GroupKind::ExactDuplicate => "exact-duplicate",
-                    GroupKind::NearDuplicate => "near-duplicate",
-                    GroupKind::Fork => "fork",
-                }
+    for (id, group) in groups.iter().enumerate() {
+        let (kind, reason) = match group.kind {
+            GroupKind::ExactDuplicate => (
+                "exact_duplicate",
+                "Same files as the primary; check branches and history before archiving",
             ),
-            group_id: Some(idx),
-        });
-
-        // Other repos: archive
-        for repo_name in &group.repos {
-            if repo_name == &group.primary {
-                continue;
-            }
-            repos_to_archive.insert(repo_name.clone());
-            let suggestion = match group.kind {
-                GroupKind::ExactDuplicate => {
-                    "Exact duplicate — safe to archive, consider git remote consolidation".to_string()
-                }
-                GroupKind::NearDuplicate => {
-                    "Near-duplicate — review before archiving, may contain unique changes".to_string()
-                }
-                GroupKind::Fork => {
-                    "Fork — consider merging unique commits into primary, then archive".to_string()
-                }
-            };
+            GroupKind::NearDuplicate => (
+                "near_duplicate",
+                "Most files are the same as the primary; review the rest before archiving",
+            ),
+            GroupKind::Fork => (
+                "fork",
+                "Same base name and half or more of the files; merge unique work first",
+            ),
+        };
+        let primary = &fps[group.primary];
+        if kept.insert(group.primary) {
             actions.push(Action {
-                repo: repo_name.clone(),
-                action: "archive".to_string(),
-                reason: suggestion,
-                group_id: Some(idx),
+                repo: primary.repo_name.clone(),
+                action: "keep".to_string(),
+                reason: format!("Primary of a {kind} group: best commits, tests and readme score"),
+                group_id: Some(id),
             });
         }
-
-        // Build detail
-        let details: Vec<RepoDetail> = group
-            .repos
-            .iter()
-            .map(|name| {
-                let fp = fp_map.get(name.as_str()).cloned();
-                let default = Fingerprint {
-                    repo_name: name.clone(),
-                    repo_path: String::new(),
-                    content_hash: String::new(),
-                    dependencies: vec![],
-                    test_count: 0,
-                    source_file_count: 0,
-                    has_readme: false,
-                    commit_count: 0,
-                    file_types: HashMap::new(),
-                };
-                let fp = fp.unwrap_or(&default);
-                RepoDetail {
-                    name: fp.repo_name.clone(),
-                    path: fp.repo_path.clone(),
-                    source_files: fp.source_file_count,
-                    tests: fp.test_count,
-                    commits: fp.commit_count,
-                    has_readme: fp.has_readme,
-                }
-            })
-            .collect();
-
-        let kind_str = match group.kind {
-            GroupKind::ExactDuplicate => "exact_duplicate",
-            GroupKind::NearDuplicate => "near_duplicate",
-            GroupKind::Fork => "fork",
-        };
-
-        let merge_suggestion = match group.kind {
-            GroupKind::ExactDuplicate => format!(
-                "Archive {} repo(s), keep {} as canonical",
-                group.repos.len() - 1,
-                group.primary
-            ),
-            GroupKind::NearDuplicate => format!(
-                "Review differences between repos, merge unique work into {}, then archive others",
-                group.primary
-            ),
-            GroupKind::Fork => format!(
-                "Consolidate forks into {}, cherry-pick any unique commits from others",
-                group.primary
-            ),
-        };
-
+        for &m in group.members.iter().filter(|&&m| m != group.primary) {
+            archived += 1;
+            actions.push(Action {
+                repo: fps[m].repo_name.clone(),
+                action: "archive".to_string(),
+                reason: reason.to_string(),
+                group_id: Some(id),
+            });
+        }
         duplicate_groups.push(DuplicateGroupDetail {
-            id: idx,
-            kind: kind_str.to_string(),
-            repos: details,
-            primary: group.primary.clone(),
+            id,
+            kind: kind.to_string(),
+            repos: group
+                .members
+                .iter()
+                .map(|&m| {
+                    let fp = &fps[m];
+                    RepoDetail {
+                        name: fp.repo_name.clone(),
+                        path: fp.repo_path.clone(),
+                        source_files: fp.source_file_count,
+                        tests: fp.test_count,
+                        commits: fp.commit_count,
+                        has_readme: fp.has_readme,
+                    }
+                })
+                .collect(),
+            primary: primary.repo_name.clone(),
             similarity: group.similarity,
-            suggestion: merge_suggestion,
+            suggestion: format!("{reason} (primary: {})", primary.repo_name),
         });
     }
 
-    let total_duped = repos_to_archive.len();
-    let savings_pct = if fingerprints.is_empty() {
+    let percent = if fps.is_empty() {
         0.0
     } else {
-        (total_duped as f64 / fingerprints.len() as f64) * 100.0
+        archived as f64 / fps.len() as f64 * 100.0
     };
-
     DedupPlan {
         summary: Summary {
-            total_repos: fingerprints.len(),
-            exact_duplicates: exact_count,
-            near_duplicates: near_count,
-            forks: fork_count,
-            repos_to_keep: fingerprints.len() - total_duped,
-            repos_to_archive: total_duped,
+            total_repos: fps.len(),
+            exact_duplicates: count(GroupKind::ExactDuplicate),
+            near_duplicates: count(GroupKind::NearDuplicate),
+            forks: count(GroupKind::Fork),
+            repos_to_keep: fps.len() - archived,
+            repos_to_archive: archived,
             potential_savings: format!(
-                "{:.1}% of repos ({}/{} repos could be archived)",
-                savings_pct, total_duped, fingerprints.len()
+                "{percent:.1}% of repos ({archived}/{} could be archived)",
+                fps.len()
             ),
         },
         actions,
@@ -208,13 +146,11 @@ mod tests {
         Fingerprint {
             repo_name: name.to_string(),
             repo_path: format!("/repos/{}", name),
-            content_hash: "test_hash".to_string(),
-            dependencies: vec![],
+            files: None,
             test_count: 5,
             source_file_count: 10,
             has_readme: true,
             commit_count: 42,
-            file_types: HashMap::new(),
         }
     }
 
@@ -229,8 +165,8 @@ mod tests {
     fn test_single_exact_duplicate_group() {
         let groups = vec![RepoGroup {
             kind: GroupKind::ExactDuplicate,
-            repos: vec!["repo-a".to_string(), "repo-b".to_string()],
-            primary: "repo-a".to_string(),
+            members: vec![0, 1],
+            primary: 0,
             similarity: 1.0,
         }];
         let fps = vec![make_fp("repo-a"), make_fp("repo-b")];
@@ -244,8 +180,8 @@ mod tests {
     fn test_keep_action_has_reason() {
         let groups = vec![RepoGroup {
             kind: GroupKind::NearDuplicate,
-            repos: vec!["x".to_string(), "y".to_string()],
-            primary: "x".to_string(),
+            members: vec![0, 1],
+            primary: 0,
             similarity: 0.95,
         }];
         let fps = vec![make_fp("x"), make_fp("y")];
@@ -258,8 +194,8 @@ mod tests {
     fn test_archive_action_for_non_primary() {
         let groups = vec![RepoGroup {
             kind: GroupKind::Fork,
-            repos: vec!["main".to_string(), "fork1".to_string()],
-            primary: "main".to_string(),
+            members: vec![0, 1],
+            primary: 0,
             similarity: 0.8,
         }];
         let fps = vec![make_fp("main"), make_fp("fork1")];
@@ -278,8 +214,8 @@ mod tests {
         // 4 repos, 1 pair of exact duplicates → 1 archive
         let groups = vec![RepoGroup {
             kind: GroupKind::ExactDuplicate,
-            repos: vec!["a".to_string(), "b".to_string()],
-            primary: "a".to_string(),
+            members: vec![0, 1],
+            primary: 0,
             similarity: 1.0,
         }];
         let fps = vec![make_fp("a"), make_fp("b"), make_fp("c"), make_fp("d")];

@@ -1,8 +1,9 @@
-use crate::fingerprint::{hamming_distance, Fingerprint};
+use crate::fingerprint::Fingerprint;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::cmp::Reverse;
+use std::collections::BTreeSet;
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
 pub enum GroupKind {
     ExactDuplicate,
     NearDuplicate,
@@ -12,261 +13,204 @@ pub enum GroupKind {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RepoGroup {
     pub kind: GroupKind,
-    pub repos: Vec<String>,
-    /// The repo recommended as the "primary" to keep
-    pub primary: String,
-    /// Similarity score (0.0–1.0)
+    /// Positions in the fingerprint list.
+    pub members: Vec<usize>,
+    /// The member to keep.
+    pub primary: usize,
+    /// Lowest similarity of any member to the primary.
     pub similarity: f64,
 }
 
-/// Strip version-like suffixes from repo name to find the "base" name
-fn regex_suffix() -> &'static str {
-    // Matches trailing patterns like: -v2, -v3, -copy, -backup, -old, -bak, -2, -3, etc.
-    r"(-v\d+|-copy|-backup|-old|-bak|-\d+)$"
+/// Forks share a base name and at least this part of their files.
+const FORK_SIMILARITY: f64 = 0.5;
+
+/// Shared files divided by all files (Jaccard index). Files are the same only
+/// if path and content are the same. 0 if either side is empty or unreadable.
+pub fn similarity(a: &Fingerprint, b: &Fingerprint) -> f64 {
+    match (&a.files, &b.files) {
+        (Some(a), Some(b)) if !a.is_empty() && !b.is_empty() => {
+            let shared = a.intersection(b).count();
+            shared as f64 / (a.len() + b.len() - shared) as f64
+        }
+        _ => 0.0,
+    }
 }
 
-/// Group repos into exact duplicates, near-duplicates, and forks
-pub fn group_repos(fingerprints: &[Fingerprint], max_distance: u32) -> Vec<RepoGroup> {
-    let mut groups: Vec<RepoGroup> = Vec::new();
-    let mut assigned: HashMap<String, usize> = HashMap::new();
-
-    // 1. Find exact duplicates (same content_hash)
-    let mut hash_map: HashMap<String, Vec<usize>> = HashMap::new();
-    for (i, fp) in fingerprints.iter().enumerate() {
-        hash_map
-            .entry(fp.content_hash.clone())
-            .or_default()
-            .push(i);
-    }
-
-    for (_, indices) in &hash_map {
-        if indices.len() < 2 {
-            continue;
-        }
-        let names: Vec<String> = indices.iter().map(|&i| fingerprints[i].repo_name.clone()).collect();
-        let best = pick_best(indices, fingerprints);
-        let group = RepoGroup {
-            kind: GroupKind::ExactDuplicate,
-            repos: names,
-            primary: fingerprints[best].repo_name.clone(),
-            similarity: 1.0,
+/// The repo's folder name without copy suffixes such as `-v2`, `-old` or `-3`.
+fn base_name(name: &str) -> &str {
+    let mut base = name.rsplit(['/', '\\']).next().unwrap_or(name);
+    loop {
+        let Some((head, tail)) = base.rsplit_once('-') else {
+            return base;
         };
-        let group_idx = groups.len();
-        groups.push(group);
-        for &i in indices {
-            assigned.insert(fingerprints[i].repo_name.clone(), group_idx);
+        let number = tail.strip_prefix('v').unwrap_or(tail);
+        let is_number = !number.is_empty() && number.bytes().all(|c| c.is_ascii_digit());
+        if !is_number && !["copy", "backup", "old", "bak"].contains(&tail) {
+            return base;
         }
+        base = head;
     }
+}
 
-    // 2. Find near-duplicates (similar feature bits)
-    let bits: Vec<[u8; 32]> = fingerprints.iter().map(|fp| fp.to_feature_bits()).collect();
+fn score(fp: &Fingerprint) -> u64 {
+    u64::from(fp.has_readme) * 100
+        + u64::from(fp.commit_count.min(1000))
+        + u64::from(fp.test_count) * 10
+        + u64::from(fp.source_file_count)
+}
 
-    for i in 0..fingerprints.len() {
-        if assigned.contains_key(&fingerprints[i].repo_name) {
-            continue;
-        }
-        for j in (i + 1)..fingerprints.len() {
-            if assigned.contains_key(&fingerprints[j].repo_name) {
+/// Group repos around the best-scored ones. Every member is compared directly
+/// with the primary of its group, and no repo is both kept and archived.
+pub fn group_repos(fps: &[Fingerprint], min_similarity: f64) -> Vec<RepoGroup> {
+    let mut order: Vec<usize> = (0..fps.len()).collect();
+    order.sort_by_key(|&i| (Reverse(score(&fps[i])), &fps[i].repo_path));
+
+    let mut groups = Vec::new();
+    // Repos already listed to be archived.
+    let mut gone = BTreeSet::new();
+    // Primaries: they stay, so they never join another group.
+    let mut kept = BTreeSet::new();
+    for kind in [
+        GroupKind::ExactDuplicate,
+        GroupKind::NearDuplicate,
+        GroupKind::Fork,
+    ] {
+        for &primary in &order {
+            if gone.contains(&primary) {
                 continue;
             }
-            let dist = hamming_distance(&bits[i], &bits[j]);
-            if dist <= max_distance {
-                let similarity = 1.0 - (dist as f64 / 256.0);
-                let best = if score_repo(&fingerprints[i]) >= score_repo(&fingerprints[j]) {
-                    i
-                } else {
-                    j
-                };
-                let group = RepoGroup {
-                    kind: GroupKind::NearDuplicate,
-                    repos: vec![fingerprints[i].repo_name.clone(), fingerprints[j].repo_name.clone()],
-                    primary: fingerprints[best].repo_name.clone(),
-                    similarity,
-                };
-                let group_idx = groups.len();
-                groups.push(group);
-                assigned.insert(fingerprints[i].repo_name.clone(), group_idx);
-                assigned.insert(fingerprints[j].repo_name.clone(), group_idx);
-                break; // each repo joins at most one near-dupe group
-            }
-        }
-    }
-
-    // 3. Find forks (same name prefix + similar structure)
-    let name_prefixes: Vec<String> = fingerprints
-        .iter()
-        .map(|fp| {
-            let name = &fp.repo_name;
-            // Strip common version suffixes: -v2, -v3, -copy, -backup, -old, -bak, -2, -3
-            let re = regex_suffix();
-            re.replace(name, "").to_string()
-        })
-        .collect();
-
-    for i in 0..fingerprints.len() {
-        if assigned.contains_key(&fingerprints[i].repo_name) {
-            continue;
-        }
-        let mut fork_group = vec![i];
-        for j in (i + 1)..fingerprints.len() {
-            if assigned.contains_key(&fingerprints[j].repo_name) {
-                continue;
-            }
-            if name_prefixes[i] == name_prefixes[j] && name_prefixes[i].len() >= 3 {
-                // Also check structure similarity
-                let dist = hamming_distance(&bits[i], &bits[j]);
-                if dist <= max_distance * 3 {
-                    fork_group.push(j);
+            let matches = |i: usize| {
+                let s = similarity(&fps[primary], &fps[i]);
+                match kind {
+                    GroupKind::ExactDuplicate => s == 1.0,
+                    GroupKind::NearDuplicate => s >= min_similarity,
+                    GroupKind::Fork => {
+                        let base = base_name(&fps[primary].repo_name);
+                        base.len() >= 3
+                            && base == base_name(&fps[i].repo_name)
+                            && s >= FORK_SIMILARITY
+                    }
                 }
-            }
-        }
-        if fork_group.len() >= 2 {
-            let best = pick_best(&fork_group, fingerprints);
-            let names: Vec<String> = fork_group.iter().map(|&idx| fingerprints[idx].repo_name.clone()).collect();
-            let similarity = compute_avg_similarity(&fork_group, &bits);
-            let group = RepoGroup {
-                kind: GroupKind::Fork,
-                repos: names,
-                primary: fingerprints[best].repo_name.clone(),
-                similarity,
             };
-            let group_idx = groups.len();
-            groups.push(group);
-            for &idx in &fork_group {
-                assigned.insert(fingerprints[idx].repo_name.clone(), group_idx);
+            let others: Vec<usize> = order
+                .iter()
+                .copied()
+                .filter(|&i| i != primary && !gone.contains(&i) && !kept.contains(&i) && matches(i))
+                .collect();
+            if others.is_empty() {
+                continue;
             }
+            kept.insert(primary);
+            gone.extend(others.iter().copied());
+            let lowest = others
+                .iter()
+                .map(|&i| similarity(&fps[primary], &fps[i]))
+                .fold(1.0, f64::min);
+            let mut members = vec![primary];
+            members.extend(others);
+            groups.push(RepoGroup {
+                kind,
+                members,
+                primary,
+                similarity: lowest,
+            });
         }
     }
-
-    groups.sort_by(|a, b| {
-        let kind_order = |k: &GroupKind| match k {
-            GroupKind::ExactDuplicate => 0,
-            GroupKind::NearDuplicate => 1,
-            GroupKind::Fork => 2,
-        };
-        kind_order(&a.kind).cmp(&kind_order(&b.kind))
-    });
-
     groups
-}
-
-/// Score a repo for "keep" preference
-fn score_repo(fp: &Fingerprint) -> u32 {
-    let mut score = 0;
-    if fp.has_readme {
-        score += 100;
-    }
-    score += fp.commit_count.min(1000);
-    score += fp.test_count * 10;
-    score += fp.source_file_count;
-    score
-}
-
-fn pick_best(indices: &[usize], fingerprints: &[Fingerprint]) -> usize {
-    indices
-        .iter()
-        .copied()
-        .max_by_key(|&i| score_repo(&fingerprints[i]))
-        .unwrap_or(indices[0])
-}
-
-fn compute_avg_similarity(indices: &[usize], bits: &[[u8; 32]]) -> f64 {
-    if indices.len() < 2 {
-        return 1.0;
-    }
-    let mut total = 0.0;
-    let mut count = 0;
-    for i in 0..indices.len() {
-        for j in (i + 1)..indices.len() {
-            let dist = hamming_distance(&bits[indices[i]], &bits[indices[j]]);
-            total += 1.0 - (dist as f64 / 256.0);
-            count += 1;
-        }
-    }
-    if count == 0 {
-        1.0
-    } else {
-        total / count as f64
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashMap;
 
-    fn make_fp(name: &str, content_hash: &str, deps: &[&str], tests: u32, commits: u32) -> Fingerprint {
+    fn fp(name: &str, files: &[u8], commits: u32) -> Fingerprint {
         Fingerprint {
             repo_name: name.to_string(),
-            repo_path: format!("/repos/{}", name),
-            content_hash: content_hash.to_string(),
-            dependencies: deps.iter().map(|s| s.to_string()).collect(),
-            test_count: tests,
-            source_file_count: 5,
+            repo_path: format!("/repos/{name}"),
+            files: Some(files.iter().map(|&f| [f; 32]).collect()),
+            test_count: 0,
+            source_file_count: 0,
             has_readme: false,
             commit_count: commits,
-            file_types: HashMap::new(),
         }
     }
 
     #[test]
-    fn test_no_groups_for_unique_repos() {
-        let fps = vec![
-            make_fp("a", "hash_a", &["serde"], 1, 10),
-            make_fp("b", "hash_b", &["clap"], 2, 20),
-            make_fp("c", "hash_c", &["tokio"], 3, 30),
-        ];
-        let groups = group_repos(&fps, 2);
-        assert!(groups.is_empty());
+    fn base_names() {
+        assert_eq!(base_name("x/agent-riff-v2"), "agent-riff");
+        assert_eq!(base_name("tool-old-3"), "tool");
+        assert_eq!(base_name("well-behaved"), "well-behaved");
+        assert_eq!(base_name("parser"), "parser");
     }
 
     #[test]
-    fn test_exact_duplicate_grouping() {
-        let fps = vec![
-            make_fp("repo1", "same_hash", &["serde"], 1, 10),
-            make_fp("repo2", "same_hash", &["serde"], 1, 20),
+    fn exact_near_and_fork() {
+        let fps = [
+            fp("app", &[1, 2, 3, 4], 9),
+            fp("app-copy", &[1, 2, 3, 4], 1),
+            fp("app-old", &[1, 2, 3], 1),
+            fp("other", &[7, 8], 1),
         ];
-        let groups = group_repos(&fps, 2);
-        assert_eq!(groups.len(), 1);
-        assert_eq!(groups[0].kind, GroupKind::ExactDuplicate);
-        assert_eq!(groups[0].primary, "repo2"); // more commits
+        let groups = group_repos(&fps, 0.9);
+        let found: Vec<_> = groups.iter().map(|g| (g.kind, g.members.clone())).collect();
+        assert_eq!(
+            found,
+            [
+                (GroupKind::ExactDuplicate, vec![0, 1]),
+                (GroupKind::Fork, vec![0, 2]),
+            ]
+        );
     }
 
     #[test]
-    fn test_fork_grouping_by_prefix() {
-        // agent-riff, agent-riff-v2 — same base prefix, different enough to be forks not near-dupes
-        let fp1 = make_fp("agent-riff", "hash1", &["clap"], 5, 50);
-        let fp2 = make_fp("agent-riff-v2", "hash2", &["clap"], 100, 200);
-        // Use a small max_distance so near-duplicate doesn't catch them, but fork threshold (3x) will
-        let fps = vec![fp1, fp2];
-        let groups = group_repos(&fps, 10);
-        // They should be grouped — either as forks or near-duplicates
-        assert!(!groups.is_empty(), "repos with same base name should be grouped");
-    }
-
-    #[test]
-    fn test_primary_picks_readme_and_tests() {
-        let fps = vec![
-            make_fp("repo-no-readme", "same", &["serde"], 0, 5),
-            make_fp("repo-with-readme", "same", &["serde"], 10, 5),
-        ];
-        // Manually override
-        let mut fps = fps;
-        fps[1].has_readme = true;
-
-        let groups = group_repos(&fps, 2);
-        assert_eq!(groups[0].primary, "repo-with-readme");
-    }
-
-    #[test]
-    fn test_groups_sorted_by_kind() {
-        let mut fps = vec![
-            make_fp("a", "h1", &[], 0, 1),
-            make_fp("b", "h1", &[], 0, 2), // exact dupe with a
-        ];
-        // Add near-dupes would need specific feature bits, just test sorting
-        let groups = group_repos(&fps, 2);
-        // Only exact duplicates exist here
-        assert!(groups.iter().all(|g| g.kind == GroupKind::ExactDuplicate));
+    fn random_fleets_keep_the_promises() {
+        let mut seed = 7u64;
+        let mut next = move |n: u64| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (seed >> 33) % n
+        };
+        for _ in 0..3000 {
+            let fps: Vec<Fingerprint> = (0..1 + next(7))
+                .map(|i| {
+                    let mask = next(32);
+                    let files: Vec<u8> = (0..5).filter(|b| mask >> b & 1 == 1).collect();
+                    let suffix = ["", "-old", "-v2"][next(3) as usize];
+                    let mut f = fp(&format!("d{i}/tool{suffix}"), &files, next(5) as u32);
+                    if next(9) == 0 {
+                        f.files = None;
+                    }
+                    f
+                })
+                .collect();
+            let min = [0.6, 0.75, 1.0][next(3) as usize];
+            let groups = group_repos(&fps, min);
+            let primaries: BTreeSet<usize> = groups.iter().map(|g| g.primary).collect();
+            let mut archived = BTreeSet::new();
+            for g in &groups {
+                for &m in g.members.iter().filter(|&&m| m != g.primary) {
+                    assert!(archived.insert(m), "archived twice");
+                    assert!(!primaries.contains(&m), "kept and archived");
+                    // Similarity counted the slow way.
+                    let a = fps[g.primary].files.as_ref().unwrap();
+                    let b = fps[m].files.as_ref().unwrap();
+                    let all: BTreeSet<_> = a.iter().chain(b).collect();
+                    let shared = all.iter().filter(|x| a.contains(**x) && b.contains(**x));
+                    let s = shared.count() as f64 / all.len() as f64;
+                    match g.kind {
+                        GroupKind::ExactDuplicate => assert_eq!(a, b),
+                        GroupKind::NearDuplicate => assert!(s >= min),
+                        GroupKind::Fork => assert!(s >= FORK_SIMILARITY),
+                    }
+                }
+            }
+            // No identical pair is left over.
+            for i in 0..fps.len() {
+                for j in 0..i {
+                    let same = fps[i].files.as_ref().is_some_and(|f| !f.is_empty())
+                        && fps[i].files == fps[j].files;
+                    assert!(!same || archived.contains(&i) || archived.contains(&j));
+                }
+            }
+        }
     }
 }
